@@ -615,10 +615,10 @@ def test_policy_remembers_a_target_that_left_perception(layout: Layout, make_obs
     obs = make_obs().fill_floor().enemy(0, rel_cells=(5.0, 3.0)).player().build()
     first = policy(obs, info_with_offset(), layout)
     assert first[0] != 0
-    assert policy._goal is not None
+    assert policy.nav._goal is not None
     empty = make_obs().fill_floor().player().build()
     second = policy(empty, info_with_offset(), layout)
-    assert policy._goal is not None, "the goal survives a window without perception"
+    assert policy.nav._goal is not None, "the goal survives a window without perception"
     assert second[0] != 0, "and the body keeps walking to it"
 
 

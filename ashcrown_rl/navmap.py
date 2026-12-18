@@ -33,7 +33,9 @@ policy itself built; there is no engine change and no schema change.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -56,6 +58,122 @@ def _screen_distance(a: tuple[int, int], b: tuple[int, int]) -> float:
     """Screen-space distance between two portal-relative grid cells."""
     delta = (float(a[0] - b[0]), float(a[1] - b[1]))
     return float(np.hypot(*screen_delta(delta)))
+
+
+def offset_vector(offset: Any) -> np.ndarray | None:
+    """``info.player_cell_offset`` as a finite 2-vector, or ``None``."""
+    if not isinstance(offset, (list, tuple, np.ndarray)) or len(offset) < 2:
+        return None
+    vector = np.array([float(offset[0]), float(offset[1])], dtype=np.float64)
+    return vector if np.all(np.isfinite(vector)) else None
+
+
+@dataclass(frozen=True)
+class NavDecision:
+    """One navigation-layer decision (RL-9).
+
+    ``step`` is the first iso-grid step toward ``goal`` (or ``None`` when the
+    navigation layer defers to the combat/explore core); ``goal`` is the
+    portal-relative cell being routed to (``None`` when there is none).
+    """
+
+    step: tuple[int, int] | None
+    goal: tuple[int, int] | None
+    goal_kind: str | None = None
+
+
+class NavMemory:
+    """The expert's route-planning memory, shared by the heuristic and RL-9.
+
+    This is the stateful half of ``HeuristicPolicy._nav_move`` factored out of
+    ``baseline.py`` so the route-state observation wrapper can maintain the
+    *exact same* memory the demonstrator uses — the same portal-relative
+    :class:`NavMap`, the committed enemy goal, the explore destination and their
+    ages. It is built only from the published observation and ``info`` (no
+    engine change), so it is legal at evaluation time.
+
+    The behaviour must stay **bit-identical** to the heuristic's navigation
+    layer; ``tests/test_baseline.py`` (and a fixed-seed heuristic eval) pin it.
+    """
+
+    def __init__(
+        self,
+        layout: Layout,
+        *,
+        goal_memory_decisions: int = 90,
+        local_approach_px: float = 260.0,
+    ) -> None:
+        self.layout = layout
+        self.goal_memory_decisions = int(goal_memory_decisions)
+        self.local_approach_px = float(local_approach_px)
+        self.map = NavMap(layout)
+        self._goal: tuple[int, int] | None = None
+        self._goal_age = 0
+        self._explore_goal: tuple[int, int] | None = None
+        self._explore_age = 0
+
+    def update_and_step(
+        self, obs: np.ndarray, info: Mapping[str, Any] | None = None
+    ) -> NavDecision:
+        """Fold this window into the map and return the navigation decision.
+
+        Mirrors ``HeuristicPolicy._nav_move`` exactly: a live telegraph under the
+        body and combat inside ``local_approach_px`` stay with the pure core
+        (``step=None``); otherwise the decision is the first grid step toward the
+        committed enemy goal, the active portal, the remembered goal, or the
+        explore destination.
+        """
+        grid = self.layout.grid(obs)
+        if self.layout.hazard(grid, 0, 0) >= 0.5:
+            return NavDecision(step=None, goal=None)
+        portal = self.layout.portal(obs)
+        info_offset = info.get("player_cell_offset") if isinstance(info, Mapping) else None
+        offset = offset_vector(info_offset)
+        self.map.update(grid, portal, tuple(offset) if offset is not None else (0.0, 0.0))
+        enemies = [slot for slot in self.layout.perceived_enemies(obs) if not slot.dead]
+        if enemies:
+            focus = min(enemies, key=lambda slot: (slot.screen_distance_px, slot.slot))
+            if focus.screen_distance_px <= self.local_approach_px:
+                self._goal = None
+                return NavDecision(step=None, goal=None)
+            goal = (
+                self.map.player[0] + int(round(focus.rel_cells[0])),
+                self.map.player[1] + int(round(focus.rel_cells[1])),
+            )
+            self._goal = goal
+            self._goal_age = 0
+            return NavDecision(step=self.map.step_towards(goal), goal=goal, goal_kind="enemy")
+        if portal.active:
+            self._goal = None
+            return NavDecision(
+                step=self.map.step_towards(self.map.portal),
+                goal=self.map.portal,
+                goal_kind="portal",
+            )
+        if self._goal is not None and self._goal_age < self.goal_memory_decisions:
+            self._goal_age += 1
+            return NavDecision(
+                step=self.map.step_towards(self._goal),
+                goal=self._goal,
+                goal_kind="memory",
+            )
+        self._goal = None
+        goal = self._explore_target()
+        return NavDecision(
+            step=self.map.explore_step(goal),
+            goal=goal,
+            goal_kind="explore",
+        )
+
+    def _explore_target(self) -> tuple[int, int] | None:
+        """The committed exploration destination (kept for a bounded time)."""
+        if self._explore_goal is not None and self._explore_age < self.goal_memory_decisions:
+            self._explore_age += 1
+            if self.map.step_towards(self._explore_goal) is not None:
+                return self._explore_goal
+        self._explore_goal = self.map.deepest_cell()
+        self._explore_age = 0
+        return self._explore_goal
 
 
 class NavMap:
@@ -367,4 +485,4 @@ class NavMap:
         return first
 
 
-__all__ = ["NavMap", "STEPS"]
+__all__ = ["NavDecision", "NavMap", "NavMemory", "STEPS", "offset_vector"]

@@ -56,7 +56,8 @@ from typing import Any
 
 import numpy as np
 
-from .navmap import NavMap
+from .navmap import NavMemory
+from .navmap import offset_vector as _offset_vector
 from .spaces import (
     PX_PER_CELL,
     EnemySlot,
@@ -65,6 +66,7 @@ from .spaces import (
     PortalFeatures,
     normalise,
     screen_delta,
+    step_is_free,
 )
 
 
@@ -1183,23 +1185,8 @@ def _screen_length(cell: tuple[int, int]) -> float:
 def _step_is_free(
     layout: Layout, grid: np.ndarray, step: Any, cell: tuple[int, int] = (0, 0)
 ) -> bool:
-    """True when moving ``step`` from ``cell`` lands on walkable terrain.
-
-    Diagonal moves must not cut a wall corner: both orthogonal neighbours have
-    to be walkable too (the floor generator only carves axis-aligned
-    corridors, so diagonal steps exist only in open rooms).
-    """
-    dx = int(step[0])
-    dy = int(step[1])
-    target = (cell[0] + dx, cell[1] + dy)
-    if not layout.walkable(grid, target[0], target[1]):
-        return False
-    if dx != 0 and dy != 0:
-        if not layout.walkable(grid, cell[0] + dx, cell[1]):
-            return False
-        if not layout.walkable(grid, cell[0], cell[1] + dy):
-            return False
-    return True
+    """Alias of :func:`ashcrown_rl.spaces.step_is_free` (shared with RL-9)."""
+    return step_is_free(layout, grid, step, cell)
 
 
 def _resolve_layout(info: Mapping[str, Any] | None, layout: Layout | None) -> Layout:
@@ -1281,13 +1268,16 @@ class HeuristicPolicy:
         self._flat: deque[float] = deque(maxlen=self.no_progress_windows)
         self._escape_left = 0
         self._escape_move = 0
-        self._goal: tuple[int, int] | None = None
-        self._goal_age = 0
-        self._explore_goal: tuple[int, int] | None = None
-        self._explore_age = 0
         self._sidestep_left = 0
         self._sidestep_move = 0
-        self.map = NavMap(layout)
+        # The route memory is the shared :class:`~ashcrown_rl.navmap.NavMemory`
+        # (RL-9): the heuristic and the route-state wrapper drive the exact same
+        # navigation layer, so the distilled route features mirror the expert.
+        self.nav = NavMemory(
+            layout,
+            goal_memory_decisions=config.goal_memory_decisions,
+            local_approach_px=config.local_approach_px,
+        )
 
     def __call__(
         self, obs: np.ndarray, info: Mapping[str, Any] | None = None, layout: Layout | None = None
@@ -1346,63 +1336,15 @@ class HeuristicPolicy:
         first grid step instead. Combat inside ``local_approach_px`` and the
         hazard dodge stay with the pure core; a live telegraph under the body is
         always the core's call.
-        """
-        grid = layout.grid(obs)
-        if layout.hazard(grid, 0, 0) >= 0.5:
-            return None
-        portal = layout.portal(obs)
-        offset = info.get("player_cell_offset") if isinstance(info, Mapping) else None
-        offset = _offset_vector(offset)
-        self.map.update(grid, portal, tuple(offset) if offset is not None else (0.0, 0.0))
-        enemies = [slot for slot in layout.perceived_enemies(obs) if not slot.dead]
-        if enemies:
-            focus = min(enemies, key=lambda slot: (slot.screen_distance_px, slot.slot))
-            if focus.screen_distance_px <= self.config.local_approach_px:
-                self._goal = None
-                return None
-            self._goal = (
-                self.map.player[0] + int(round(focus.rel_cells[0])),
-                self.map.player[1] + int(round(focus.rel_cells[1])),
-            )
-            self._goal_age = 0
-            step = self.map.step_towards(self._goal)
-        elif portal.active:
-            self._goal = None
-            step = self.map.step_towards(self.map.portal)
-        elif self._goal is not None and self._goal_age < self.config.goal_memory_decisions:
-            # The enemy is right at the 900 px perception edge: the map route to
-            # it often leaves the room *away* from it first, which drops it out
-            # of perception and made the policy flip between "approach" and
-            # "explore" for 4,000 decisions (measured on seed 5: 5 kills, then
-            # nothing for 273 s). Remember the last goal and keep walking to it.
-            self._goal_age += 1
-            step = self.map.step_towards(self._goal)
-        else:
-            self._goal = None
-            step = self.map.explore_step(self._explore_target())
-            if step is None:
-                return None
-        if step is None:
-            return None
-        return layout.move_for_grid_step(step)
 
-    def _explore_target(self) -> tuple[int, int] | None:
-        """The committed exploration destination (kept for a bounded time).
-
-        ``NavMap.explore_step`` re-derives "walk deeper" every window, and with
-        two equally far ends of the known area the choice flips and the body
-        oscillates between them — the measured seed-3 stall (9 kills, then 233 s
-        of walking with 0 damage and no new cells). Holding one destination for
-        ``goal_memory_decisions`` windows (and dropping it on arrival) makes the
-        walk monotone, which is what actually unfolds the map.
+        The state lives in the shared :class:`~ashcrown_rl.navmap.NavMemory`
+        (RL-9), so the heuristic and the route-state observation wrapper walk
+        the exact same plan.
         """
-        if self._explore_goal is not None and self._explore_age < self.config.goal_memory_decisions:
-            self._explore_age += 1
-            if self.map.step_towards(self._explore_goal) is not None:
-                return self._explore_goal
-        self._explore_goal = self.map.deepest_cell()
-        self._explore_age = 0
-        return self._explore_goal
+        decision = self.nav.update_and_step(obs, info)
+        if decision.step is None:
+            return None
+        return layout.move_for_grid_step(decision.step)
 
     # -- pack sidestep ------------------------------------------------------ #
     def _pack_sidestep(self, layout: Layout, obs: np.ndarray, action: np.ndarray) -> np.ndarray:
@@ -1511,14 +1453,6 @@ class HeuristicPolicy:
             if spec.moving and _step_is_free(layout, grid, spec.grid):
                 return candidate
         return 0
-
-
-def _offset_vector(offset: Any) -> np.ndarray | None:
-    """``info.player_cell_offset`` as a finite 2-vector, or ``None``."""
-    if not isinstance(offset, (list, tuple, np.ndarray)) or len(offset) < 2:
-        return None
-    vector = np.array([float(offset[0]), float(offset[1])], dtype=np.float64)
-    return vector if np.all(np.isfinite(vector)) else None
 
 
 def _rotate_move(move: int, steps: int) -> int:

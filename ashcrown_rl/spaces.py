@@ -896,6 +896,32 @@ def normalise(vector: Sequence[float]) -> np.ndarray:
     return array / length
 
 
+def step_is_free(
+    layout: Layout,
+    grid: np.ndarray,
+    step: Sequence[int],
+    cell: tuple[int, int] = (0, 0),
+) -> bool:
+    """True when moving ``step`` from ``cell`` lands on walkable terrain.
+
+    Diagonal moves must not cut a wall corner: both orthogonal neighbours have
+    to be walkable too (the floor generator only carves axis-aligned
+    corridors, so diagonal steps exist only in open rooms). Shared by the
+    heuristic baseline and the route-state feature wrapper (RL-9).
+    """
+    dx = int(step[0])
+    dy = int(step[1])
+    target = (cell[0] + dx, cell[1] + dy)
+    if not layout.walkable(grid, target[0], target[1]):
+        return False
+    if dx != 0 and dy != 0:
+        if not layout.walkable(grid, cell[0] + dx, cell[1]):
+            return False
+        if not layout.walkable(grid, cell[0], cell[1] + dy):
+            return False
+    return True
+
+
 def fixture_path() -> Path:
     """Path of the stored layout fixture (``tests/data/layout.json``)."""
     return Path(__file__).resolve().parents[1] / "tests" / "data" / "layout.json"
@@ -944,4 +970,5 @@ __all__ = [
     "load_fixture_layout",
     "normalise",
     "screen_delta",
+    "step_is_free",
 ]
