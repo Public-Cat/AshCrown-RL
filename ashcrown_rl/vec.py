@@ -33,6 +33,7 @@ from gymnasium.vector import AsyncVectorEnv, AutoresetMode
 
 from .env import AshCrownEnv
 from .history import resolve_frame_stack, wrap_frame_stack
+from .route_state import wrap_route_state
 
 #: ``AsyncVectorEnv`` worker function type (kept as a permissive alias).
 DEFAULT_CONTEXT = "spawn"
@@ -135,6 +136,7 @@ def make_vec_env(
     context: str = DEFAULT_CONTEXT,
     daemon: bool = True,
     frame_stack: int = 1,
+    route_state: bool = False,
 ) -> AshCrownVectorEnv:
     """Build ``n_envs`` AshCrown environments, one Godot process each.
 
@@ -143,18 +145,20 @@ def make_vec_env(
     master seed from OS entropy; pass an ``int`` for a reproducible rollout.
     ``frame_stack > 1`` stacks the last ``k`` observations **inside each worker**
     (``docs/07`` §5.7), so both the training policy and the collectors see the
-    same ``(k, obs_len)`` observation the evaluator rebuilds.
+    same ``(k, obs_len)`` observation the evaluator rebuilds. ``route_state``
+    appends the RL-9 route-state feature block to each frame (inside the stack).
     """
     if int(n_envs) < 1:
         raise ValueError(f"n_envs={n_envs!r} must be >= 1")
     stack = resolve_frame_stack(frame_stack)
+    route = bool(route_state)
     kwargs = dict(env_kwargs or {})
     if seed is None:
         master = int(np.random.SeedSequence().entropy)
     else:
         master = int(seed)
     env_fns = [
-        _make_worker_env(dict(kwargs), np.random.SeedSequence(worker_seed), stack)
+        _make_worker_env(dict(kwargs), np.random.SeedSequence(worker_seed), stack, route)
         for worker_seed in worker_seeds(master, int(n_envs))
     ]
     # ``AsyncVectorEnv.__init__`` builds one env in *this* process from
@@ -182,12 +186,17 @@ def _make_worker_env(
     kwargs: dict[str, Any],
     seed_sequence: np.random.SeedSequence,
     frame_stack: int = 1,
+    route_state: bool = False,
 ) -> Any:
     """Picklable ``env_fn`` for one worker (spawn-safe: no closures over envs)."""
     stack = resolve_frame_stack(frame_stack)
+    route = bool(route_state)
 
     def _factory() -> Any:
         env: Any = SeededAshCrownEnv(AshCrownEnv(**kwargs), seed_sequence)
+        # The route-state feature block is computed per raw frame, inside the
+        # stack so every stacked frame carries it.
+        env = wrap_route_state(env, route)
         # Outermost on purpose: the stack must be the last wrapper so the
         # published observation is the stacked one and no other wrapper has to
         # know about it.

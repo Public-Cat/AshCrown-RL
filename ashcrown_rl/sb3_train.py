@@ -26,14 +26,25 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch as th
+from gymnasium import spaces
 from gymnasium.vector import AsyncVectorEnv, AutoresetMode
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback
+from stable_baselines3.common.policies import ActorCriticPolicy
 from stable_baselines3.common.vec_env import VecEnv
 from stable_baselines3.common.vec_env.base_vec_env import VecEnvIndices
 
 from .env import AshCrownEnv
 from .history import policy_obs_len, resolve_frame_stack, wrap_frame_stack
+from .route_state import (
+    FEATURE_LEN,
+    MOVE_LEGAL_OFFSET,
+    MOVE_LEGAL_SIZE,
+    feature_config,
+    route_policy_obs_len,
+    wrap_route_state,
+)
 from .train import (
     CURVE_COLUMNS,
     METADATA_VERSION,
@@ -343,6 +354,82 @@ class AnchoredPPO(PPO):
 
 
 # --------------------------------------------------------------------------- #
+# Action masking (RL-9)
+# --------------------------------------------------------------------------- #
+class MaskedActorCriticPolicy(ActorCriticPolicy):
+    """ActorCriticPolicy whose move head is masked by ``move_legal`` (RL-9).
+
+    Reads the ``move_legal`` sub-block from the newest frame's route-state
+    feature block (the observation tail), sets the move head's logits for
+    illegal moves to ``-inf`` before the MultiCategorical distribution is
+    built, and falls back to the unmasked logits when every move is illegal.
+    The attack/interact heads are never masked. The action space stays
+    ``MultiDiscrete([9, 2, 2])``.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        if not isinstance(self.action_space, spaces.MultiDiscrete):
+            raise ValueError("MaskedActorCriticPolicy needs a MultiDiscrete action space")
+        nvec = [int(value) for value in self.action_space.nvec]
+        if nvec[0] != MOVE_LEGAL_SIZE:
+            raise ValueError(f"move head size {nvec[0]} != move_legal size {MOVE_LEGAL_SIZE}")
+        self._move_mask: th.Tensor | None = None
+
+    def _extract_move_mask(self, obs: th.Tensor) -> th.Tensor:
+        """The ``(B, 9)`` move_legal block from the flattened observation."""
+        flat = obs.reshape(obs.shape[0], -1)
+        start = -FEATURE_LEN + MOVE_LEGAL_OFFSET
+        return flat[:, start : start + MOVE_LEGAL_SIZE]
+
+    def _get_action_dist_from_latent(self, latent_pi: th.Tensor) -> Any:
+        mean_actions = self.action_net(latent_pi)
+        mask = self._move_mask
+        if mask is not None:
+            move = mean_actions[:, :MOVE_LEGAL_SIZE]
+            legal = mask > 0.5
+            any_legal = legal.any(dim=1, keepdim=True)
+            masked = th.where(legal, move, th.full_like(move, float("-inf")))
+            # If every move is illegal, fall back to the unmasked logits.
+            masked = th.where(any_legal.expand_as(masked), masked, move)
+            mean_actions = th.cat([masked, mean_actions[:, MOVE_LEGAL_SIZE:]], dim=1)
+        return self.action_dist.proba_distribution(action_logits=mean_actions)
+
+    def forward(
+        self, obs: th.Tensor, deterministic: bool = False
+    ) -> tuple[th.Tensor, th.Tensor, th.Tensor]:
+        self._move_mask = self._extract_move_mask(obs)
+        return super().forward(obs, deterministic)
+
+    def evaluate_actions(
+        self, obs: th.Tensor, actions: th.Tensor
+    ) -> tuple[th.Tensor, th.Tensor, th.Tensor | None]:
+        self._move_mask = self._extract_move_mask(obs)
+        return super().evaluate_actions(obs, actions)
+
+    def get_distribution(self, obs: th.Tensor) -> Any:
+        self._move_mask = self._extract_move_mask(obs)
+        return super().get_distribution(obs)
+
+    def unmasked_distribution(self, obs: th.Tensor) -> Any:
+        """The action distribution WITHOUT the move mask (for BC/DAgger fitting).
+
+        Behaviour cloning matches the expert's labels, some of which are the
+        NavMap's optimistic steps onto solid props (``move_legal`` marks those
+        illegal). Fitting must therefore see the unmasked logits; the mask is
+        applied only when the policy *selects* actions (rollout / evaluation).
+        """
+        features = super().extract_features(obs, self.pi_features_extractor)
+        latent_pi = self.mlp_extractor.forward_actor(features)
+        return self.action_dist.proba_distribution(action_logits=self.action_net(latent_pi))
+
+
+def policy_spec(action_mask: bool) -> Any:
+    """The SB3 policy (class or name) for a given ``--action-mask`` flag."""
+    return MaskedActorCriticPolicy if bool(action_mask) else "MlpPolicy"
+
+
+# --------------------------------------------------------------------------- #
 # Training entry point
 # --------------------------------------------------------------------------- #
 def make_training_vec_env(
@@ -353,20 +440,24 @@ def make_training_vec_env(
     levels: Sequence[int] | None = None,
     shaping: Mapping[str, float] | None = None,
     frame_stack: int = 1,
+    route_state: bool = False,
 ) -> Sb3AshCrownVecEnv:
     """Build the SB3 vector env (optionally level-scheduled, shaped, stacked)."""
     kwargs = dict(env_kwargs)
     stack = resolve_frame_stack(frame_stack)
+    route = bool(route_state)
     shaping_active = any(float(value) for value in dict(shaping or {}).values())
     if not levels and not shaping_active:
         return Sb3AshCrownVecEnv(
-            make_vec_env(int(n_envs), seed=int(seed), env_kwargs=kwargs, frame_stack=stack)
+            make_vec_env(
+                int(n_envs), seed=int(seed), env_kwargs=kwargs, frame_stack=stack, route_state=route
+            )
         )
     # Mixed-level training: every auto-reset draws the next level of the
     # schedule, so the level cannot be pinned by the rollout loop.
     env_fns = [
         _curriculum_worker_factory(
-            dict(kwargs), int(worker_seed), list(levels or []), shaping, stack
+            dict(kwargs), int(worker_seed), list(levels or []), shaping, stack, route
         )
         for worker_seed in worker_seeds(int(seed), int(n_envs))
     ]
@@ -394,17 +485,23 @@ def _curriculum_worker_factory(
     levels: list[int],
     shaping: Mapping[str, float] | None = None,
     frame_stack: int = 1,
+    route_state: bool = False,
 ) -> Any:
     """Picklable ``env_fn`` building a level-scheduled, shaped, stacked worker env."""
     seed_sequence = np.random.SeedSequence(worker_seed)
     shaping_kwargs = dict(shaping or {})
     stack = resolve_frame_stack(frame_stack)
+    route = bool(route_state)
 
     def _factory() -> Any:
         seeder = SeededAshCrownEnv(AshCrownEnv(**kwargs), seed_sequence)
         env: Any = CurriculumEnv(seeder, levels) if levels else seeder
         if any(float(value) for value in shaping_kwargs.values()):
             env = ShapingWrapper(env, **shaping_kwargs)
+        # The route-state feature block is computed per raw frame, inside the
+        # stack so every stacked frame carries it; the shaping wrapper reads the
+        # base region (which is unaffected by the appended block).
+        env = wrap_route_state(env, route)
         # Outermost: the stack is the published observation, the shaping
         # potential keeps reading the raw frame.
         return wrap_frame_stack(env, stack)
@@ -431,12 +528,17 @@ def train_ppo(
     levels: Sequence[int] | None = None,
     shaping: Mapping[str, float] | None = None,
     frame_stack: int = 1,
+    route_state: bool = False,
+    action_mask: bool = False,
     save_freq: int = 100_000,
     eval_seeds: Mapping[str, Any] | None = None,
     git_paths: Mapping[str, str | Path] | None = None,
 ) -> dict[str, Any]:
     """Train PPO and write checkpoints, their metadata and the curve CSV."""
+    if action_mask and not route_state:
+        raise ValueError("--action-mask needs --route-state (move_legal comes from the features)")
     started = datetime.now(UTC).isoformat(timespec="seconds")
+    route = bool(route_state)
     vec = make_training_vec_env(
         n_envs=int(n_envs),
         seed=int(seed),
@@ -444,6 +546,7 @@ def train_ppo(
         levels=levels,
         shaping=shaping,
         frame_stack=frame_stack,
+        route_state=route,
     )
     metadata_factory: Callable[[int], dict[str, Any]]
     try:
@@ -463,7 +566,10 @@ def train_ppo(
             # product and both halves are recorded.
             "frame_stack": resolve_frame_stack(frame_stack),
         }
-        pins["policy_obs_len"] = policy_obs_len(pins["obs_len"], pins["frame_stack"])
+        if route:
+            pins["policy_obs_len"] = route_policy_obs_len(pins["obs_len"], pins["frame_stack"])
+        else:
+            pins["policy_obs_len"] = policy_obs_len(pins["obs_len"], pins["frame_stack"])
 
         def metadata_factory(steps: int) -> dict[str, Any]:
             return {
@@ -471,6 +577,7 @@ def train_ppo(
                 "created": datetime.now(UTC).isoformat(timespec="seconds"),
                 "checkpoint": "",
                 **pins,
+                **feature_config(route_state=route, action_mask=action_mask),
                 "frame_skip": int(env_kwargs.get("frame_skip", 4)),
                 "env": dict(env_kwargs),
                 "seeds": dict(eval_seeds or {}),
@@ -498,7 +605,7 @@ def train_ppo(
             else {}
         )
         model = model_class(
-            "MlpPolicy",
+            policy_spec(action_mask),
             vec,
             device=device,
             seed=int(seed),
@@ -542,9 +649,11 @@ def train_ppo(
 
 __all__ = [
     "AnchoredPPO",
+    "MaskedActorCriticPolicy",
     "MetadataCheckpointCallback",
     "Sb3AshCrownVecEnv",
     "TrainingCurveCallback",
     "make_training_vec_env",
+    "policy_spec",
     "train_ppo",
 ]

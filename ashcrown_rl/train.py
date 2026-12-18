@@ -69,6 +69,7 @@ import numpy as np
 
 from .env import AshCrownEnv
 from .history import policy_obs_len, resolve_frame_stack
+from .route_state import feature_hash_for, feature_schema_from, route_policy_obs_len
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only, the extra is optional
     from stable_baselines3 import PPO
@@ -190,6 +191,9 @@ def verify_metadata(
     observation_config: Mapping[str, Any] | None,
     frame_stack: int | None = None,
     obs_len: int | None = None,
+    feature_schema: str | None = None,
+    feature_hash: str | None = None,
+    action_mask: bool | None = None,
 ) -> None:
     """Refuse a checkpoint whose environment contract differs from the live one.
 
@@ -198,6 +202,12 @@ def verify_metadata(
     checkpoint trained on a 4-frame stack must not be loaded against a 1-frame
     environment (or against a different stack length). Checkpoints written
     before the stack existed have no ``frame_stack`` key and mean 1.
+
+    ``feature_schema``/``feature_hash``/``action_mask`` guard the RL-9 route
+    state: a checkpoint trained on the appended feature block (or the masked
+    policy) must not be loaded against an env/policy that does not provide it.
+    Checkpoints written before RL-9 carry no ``feature_schema`` key and mean
+    ``"none"`` / mask off.
     """
     if protocol is not None and metadata.get("protocol") != protocol:
         raise MetadataMismatch(
@@ -224,16 +234,40 @@ def verify_metadata(
                 f"checkpoint frame_stack {recorded_stack} != requested {live_stack}"
                 " (a stacked policy cannot be evaluated single-frame)"
             )
+    if feature_schema is not None:
+        recorded = feature_schema_from(metadata.get("feature_schema", "none"))
+        requested = feature_schema_from(feature_schema)
+        if recorded != requested:
+            raise MetadataMismatch(
+                f"checkpoint feature_schema {recorded!r} != requested {requested!r}"
+            )
+    if feature_hash is not None:
+        recorded = str(metadata.get("feature_hash", "") or "")
+        if recorded != feature_hash:
+            raise MetadataMismatch(f"checkpoint feature_hash {recorded!r} != live {feature_hash!r}")
+    if action_mask is not None:
+        recorded = bool(metadata.get("action_mask", False))
+        if recorded != bool(action_mask):
+            raise MetadataMismatch(
+                f"checkpoint action_mask {recorded} != requested {bool(action_mask)}"
+            )
     if obs_len is not None:
         recorded_len = int(
             metadata.get("policy_obs_len")
             or policy_obs_len(int(metadata.get("obs_len", obs_len)), metadata.get("frame_stack", 1))
         )
-        expected = policy_obs_len(int(obs_len), int(metadata.get("frame_stack", 1) or 1))
+        stack = int(metadata.get("frame_stack", 1) or 1)
+        schema = feature_schema_from(metadata.get("feature_schema", "none"))
+        expected = (
+            route_policy_obs_len(int(obs_len), stack)
+            if schema != "none"
+            else policy_obs_len(int(obs_len), stack)
+        )
         if recorded_len != expected:
             raise MetadataMismatch(
                 f"checkpoint policy_obs_len {recorded_len} != live {expected}"
-                f" ({metadata.get('frame_stack', 1)} frame(s) x {int(obs_len)})"
+                f" ({stack} frame(s) x {int(obs_len)}"
+                f"{'+' + str(metadata.get('feature_len', 0)) if schema != 'none' else ''})"
             )
 
 
@@ -243,16 +277,29 @@ def load_policy(
     *,
     device: str = "cpu",
     frame_stack: int | None = None,
+    feature_schema: str | None = None,
+    action_mask: bool | None = None,
 ) -> PPO:
     """Load a PPO checkpoint after verifying its metadata against ``env``.
 
     SB3 is imported here rather than at module import time: verifying a
     sidecar is numpy-only, and only the actual load needs the ``train`` extra.
+    The RL-9 feature contract is auto-detected from the sidecar unless the
+    caller pins it (``feature_schema``/``action_mask``), in which case a
+    mismatch is refused.
     """
     from stable_baselines3 import PPO as Sb3PPO  # noqa: PLC0415 - optional extra
 
     metadata = read_metadata(checkpoint)
     if env is not None:
+        schema = (
+            feature_schema_from(metadata.get("feature_schema", "none"))
+            if feature_schema is None
+            else feature_schema_from(feature_schema)
+        )
+        mask = (
+            bool(metadata.get("action_mask", False)) if action_mask is None else bool(action_mask)
+        )
         verify_metadata(
             metadata,
             protocol=env.hello.get("protocol"),
@@ -261,6 +308,9 @@ def load_policy(
             observation_config=env.observation_config(),
             frame_stack=frame_stack,
             obs_len=env.obs_len,
+            feature_schema=schema,
+            feature_hash=feature_hash_for(schema),
+            action_mask=mask,
         )
     return Sb3PPO.load(str(checkpoint), device=device)
 
@@ -268,6 +318,16 @@ def load_policy(
 def checkpoint_frame_stack(checkpoint: str | Path) -> int:
     """The frame-stack length a checkpoint was trained (or fitted) with."""
     return resolve_frame_stack(read_metadata(checkpoint).get("frame_stack", 1))
+
+
+def checkpoint_feature_schema(checkpoint: str | Path) -> str:
+    """The route-state feature schema a checkpoint was trained with."""
+    return feature_schema_from(read_metadata(checkpoint).get("feature_schema", "none"))
+
+
+def checkpoint_action_mask(checkpoint: str | Path) -> bool:
+    """Whether a checkpoint was trained with the masked (route-state) policy."""
+    return bool(read_metadata(checkpoint).get("action_mask", False))
 
 
 # --------------------------------------------------------------------------- #
@@ -472,6 +532,8 @@ __all__ = [
     "MetadataMismatch",
     "ShapingWrapper",
     "build_metadata",
+    "checkpoint_action_mask",
+    "checkpoint_feature_schema",
     "checkpoint_frame_stack",
     "git_commit",
     "load_policy",

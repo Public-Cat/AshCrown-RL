@@ -102,6 +102,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="observation history length k (docs/07 §5.7; default 4)",
     )
+    parser.add_argument(
+        "--route-state",
+        action="store_true",
+        help="append the RL-9 route-state feature block to the observation",
+    )
+    parser.add_argument(
+        "--action-mask",
+        action="store_true",
+        help="mask the move head with move_legal (requires --route-state)",
+    )
     parser.add_argument("--n-steps", type=int, default=2048, help="rollout steps per env")
     parser.add_argument("--batch-size", type=int, default=512, help="PPO minibatch size")
     parser.add_argument("--learning-rate", type=float, default=3e-4)
@@ -245,6 +255,8 @@ def main(argv: list[str] | None = None) -> int:
             "approach_coef": args.approach_coef,
         },
         frame_stack=resolve_frame_stack(args.frame_stack),
+        route_state=bool(args.route_state),
+        action_mask=bool(args.action_mask),
         save_freq=args.save_freq,
         eval_seeds={
             "train_master": int(args.seed),

@@ -60,6 +60,7 @@ from ashcrown_rl.history import (  # noqa: E402
     stack_observations,
 )
 from ashcrown_rl.protocol import ProtocolError  # noqa: E402
+from ashcrown_rl.route_state import feature_config  # noqa: E402
 from ashcrown_rl.train import (  # noqa: E402
     METADATA_VERSION,
     git_commit,
@@ -107,6 +108,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="observation history length k (docs/07 §5.7; default 4)",
+    )
+    parser.add_argument(
+        "--route-state",
+        action="store_true",
+        help="append the RL-9 route-state feature block to the observation",
+    )
+    parser.add_argument(
+        "--action-mask",
+        action="store_true",
+        help="mask the move head with move_legal (requires --route-state)",
     )
     parser.add_argument("--weight-cap", type=float, default=10.0)
     parser.add_argument("--device", default="cpu")
@@ -162,6 +173,10 @@ def main(argv: list[str] | None = None) -> int:
     }
     net_arch = [int(value) for value in str(args.net_arch).replace(",", " ").split()]
     stack = resolve_frame_stack(args.frame_stack)
+    route = bool(args.route_state)
+    if args.action_mask and not route:
+        print("DAGGER_FAIL ValueError: --action-mask needs --route-state", file=sys.stderr)
+        return 2
     epochs = int(args.epochs) if args.epochs is not None else (10 if iteration == 0 else 4)
     checkpoint = _checkpoint_path(work_dir, iteration)
     previous = _checkpoint_path(work_dir, iteration - 1)
@@ -181,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed=int(args.val_seed),
                 env_kwargs=env_kwargs,
                 frame_stack=stack,
+                route_state=route,
             )
             save_dataset(
                 _val_path(work_dir),
@@ -214,6 +230,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed=int(args.seed),
                 env_kwargs=env_kwargs,
                 frame_stack=stack,
+                route_state=route,
             )
             source = SOURCE_DEMO
         else:
@@ -231,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
                 episode_offset=int(dataset.episode_ids.max()) + 1
                 if dataset is not None and dataset.episode_ids is not None
                 else 0,
+                route_state=route,
             )
             source = SOURCE_DAGGER
         dataset = append_samples(
@@ -290,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
             weights=weights if args.weight_cap > 1.0 else None,
             frame_stack=stack,
             stack_index=stack_index,
+            route_state=route,
+            action_mask=args.action_mask,
         )
         model.save(str(checkpoint))
         fit_s = time.perf_counter() - started
@@ -327,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
                     "samples": dataset.samples,
                     "frame_stack": int(stack),
                     "policy_obs_len": policy_obs_len(int(dataset.obs.shape[1]), stack),
+                    **feature_config(route_state=route, action_mask=args.action_mask),
                     "demo_samples": dataset.demo_samples,
                     "dagger_samples": dataset.dagger_samples,
                     "epochs": epochs,

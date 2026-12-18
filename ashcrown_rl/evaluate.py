@@ -57,6 +57,7 @@ from .baseline import HeuristicPolicy, heuristic_action
 from .env import AshCrownEnv
 from .history import DEFAULT_FRAME_STACK, ObsStack, episode_marker, resolve_frame_stack
 from .protocol import ProtocolError
+from .route_state import FEATURE_SCHEMA, feature_schema_from, wrap_route_state
 from .spaces import Layout
 
 #: Window over which the ``stuck`` diagnostic is measured (game seconds).
@@ -505,6 +506,25 @@ DEFAULT_SEED_TIMEOUT = 180.0
 DEFAULT_STARTUP_TIMEOUT = 120.0
 
 
+def _resolve_feature_contract(
+    checkpoint: str,
+    feature_schema: str | None,
+    action_mask: bool | None,
+) -> tuple[str, bool]:
+    """Resolve the RL-9 route-state contract for ``checkpoint``.
+
+    ``None`` means auto-detect from the sidecar; an explicit value pins the
+    contract and a mismatch is then refused by :func:`~ashcrown_rl.train.load_policy`.
+    """
+    from .train import checkpoint_action_mask, checkpoint_feature_schema  # noqa: PLC0415
+
+    schema = feature_schema_from(checkpoint_feature_schema(checkpoint))
+    if feature_schema is not None:
+        schema = feature_schema_from(feature_schema)
+    mask = bool(checkpoint_action_mask(checkpoint)) if action_mask is None else bool(action_mask)
+    return schema, mask
+
+
 class EvaluationTimeout(RuntimeError):
     """A worker did not finish its chunk inside the wall-clock deadline."""
 
@@ -542,7 +562,10 @@ def _ppo_chunk(payload: Mapping[str, Any], out: Any) -> None:  # pragma: no cove
             watchdog: threading.Timer | None = None
             try:
                 if env is None or policy is None:
-                    env = AshCrownEnv(**dict(payload["env_kwargs"]))
+                    env = wrap_route_state(
+                        AshCrownEnv(**dict(payload["env_kwargs"])),
+                        payload.get("feature_schema"),
+                    )
                     policy = resolve_policy(
                         "ppo",
                         0,
@@ -752,6 +775,8 @@ def evaluate_ppo(
     seed_timeout: float = DEFAULT_SEED_TIMEOUT,
     startup_timeout: float = DEFAULT_STARTUP_TIMEOUT,
     frame_stack: int | None = None,
+    feature_schema: str | None = None,
+    action_mask: bool | None = None,
     progress: bool = True,
 ) -> dict[str, Any]:
     """Fixed-seed PPO evaluation, optionally over ``workers`` processes.
@@ -762,6 +787,10 @@ def evaluate_ppo(
     ``startup_timeout`` bounds process start plus model load; a worker that
     exceeds them is killed with its Godot children and its seeds are reported as
     ``timeout`` failures instead of hanging the run.
+
+    The RL-9 route-state contract (``feature_schema`` / ``action_mask``) is
+    auto-detected from the checkpoint sidecar unless the caller pins it; a
+    mismatch is refused by the loader.
     """
     started_wall = datetime.now(UTC).isoformat(timespec="seconds")
     clock = time.perf_counter()
@@ -771,9 +800,10 @@ def evaluate_ppo(
 
         frame_stack = checkpoint_frame_stack(checkpoint)
     stack_size = resolve_frame_stack(frame_stack)
+    schema, mask = _resolve_feature_contract(checkpoint, feature_schema, action_mask)
     failures: list[dict[str, Any]] = []
     if int(workers) <= 1:
-        env = AshCrownEnv(**dict(env_kwargs or {}))
+        env = wrap_route_state(AshCrownEnv(**dict(env_kwargs or {})), schema)
         try:
             policy = resolve_policy(
                 "ppo", 0, env.layout, checkpoint=checkpoint, env=env, frame_stack=stack_size
@@ -815,6 +845,7 @@ def evaluate_ppo(
                 "max_steps": max_steps,
                 "seed_timeout": float(seed_timeout),
                 "frame_stack": stack_size,
+                "feature_schema": schema,
             }
             for index, chunk in enumerate(chunks)
         ]
@@ -1067,6 +1098,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="wall-clock seconds a worker may spend starting Godot + loading the model",
     )
     parser.add_argument("--with-hashes", action="store_true", help="store hash sequences")
+    parser.add_argument(
+        "--route-state",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="evaluate with the RL-9 route-state feature block (default: auto-detect)",
+    )
+    parser.add_argument(
+        "--action-mask",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="evaluate with the masked move head (default: auto-detect)",
+    )
     parser.add_argument("--game-project", default=None, help="game checkout (default: auto)")
     parser.add_argument("--godot-bin", default=None, help="godot binary (default: auto)")
     parser.add_argument("--out", default=None, help="write the JSON report here")
@@ -1089,6 +1132,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     try:
         if args.policy == "ppo":
+            feature_schema = None
+            if args.route_state is True:
+                feature_schema = FEATURE_SCHEMA
+            elif args.route_state is False:
+                feature_schema = "none"
             report = evaluate_ppo(
                 checkpoint=str(args.checkpoint or ""),
                 seeds=seeds,
@@ -1100,6 +1148,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_path=args.out,
                 seed_timeout=args.seed_timeout,
                 startup_timeout=args.startup_timeout,
+                feature_schema=feature_schema,
+                action_mask=args.action_mask,
             )
         else:
             report = evaluate(

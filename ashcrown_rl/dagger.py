@@ -201,12 +201,20 @@ def append_samples(
 
 
 def _head_dists(model: Any, obs: np.ndarray, device: str) -> list[Any]:
-    """Per-head ``Categorical`` distributions for ``obs`` (SB3 policy heads)."""
+    """Per-head ``Categorical`` distributions for ``obs`` (SB3 policy heads).
+
+    Held-out accuracy scores the student against the expert labels, so the
+    move mask is **not** applied here (a masked-out label would read as a false
+    error); the masked policy exposes ``unmasked_distribution`` for this.
+    """
     import torch as th  # noqa: PLC0415 - keep torch out of the import graph
 
     with th.no_grad():
         tensor = th.as_tensor(obs, dtype=th.float32, device=device)
-        return list(model.policy.get_distribution(tensor).distribution)
+        getter = (
+            getattr(model.policy, "unmasked_distribution", None) or model.policy.get_distribution
+        )
+        return list(getter(tensor).distribution)
 
 
 def head_report(

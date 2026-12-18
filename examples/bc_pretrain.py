@@ -51,6 +51,10 @@ from ashcrown_rl.history import (  # noqa: E402
     stack_indices,
 )
 from ashcrown_rl.protocol import ProtocolError  # noqa: E402
+from ashcrown_rl.route_state import (  # noqa: E402
+    feature_config,
+)
+from ashcrown_rl.sb3_train import policy_spec  # noqa: E402
 from ashcrown_rl.train import (  # noqa: E402
     METADATA_VERSION,
     _env_info,
@@ -82,29 +86,37 @@ def collect(
     seed: int,
     env_kwargs: dict[str, Any],
     frame_stack: int = 1,
+    route_state: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Roll the heuristic on ``n_envs`` processes and label its own states.
 
-    Returns ``(raw_obs, actions, episode_ids, stats)``. Each row is
+    Returns ``(stored_obs, actions, episode_ids, stats)``. Each row is
     ``(observation at decision t, action the heuristic chose at that same
     observation)`` — the pairing is built in one statement per step, before the
     environment is advanced, so no off-by-one is possible.
 
     With ``frame_stack > 1`` the *worker env* publishes the stacked window; only
     the newest frame (``obs[:, -1]``) is stored, together with the collection
-    episode id, and
-    :func:`~ashcrown_rl.history.stack_indices` rebuilds the identical window at
-    fit time (see :mod:`ashcrown_rl.dagger`).
+    episode id, and :func:`~ashcrown_rl.history.stack_indices` rebuilds the
+    identical window at fit time (see :mod:`ashcrown_rl.dagger`).
+
+    With ``route_state`` the worker env appends the route-state feature block:
+    the **stored** row keeps the full appended frame (what the student sees),
+    while the demonstrator is labelled on the base frame (``obs[:, :obs_len]``).
     """
     observations: list[np.ndarray] = []
     actions: list[np.ndarray] = []
     episodes: list[np.ndarray] = []
     stack = resolve_frame_stack(frame_stack)
+    route = bool(route_state)
     counters = np.zeros(int(n_envs), dtype=np.int64)
-    vec = make_vec_env(int(n_envs), seed=int(seed), env_kwargs=env_kwargs, frame_stack=stack)
-    stats = {"episodes": 0, "clears": 0, "frame_stack": stack}
+    vec = make_vec_env(
+        int(n_envs), seed=int(seed), env_kwargs=env_kwargs, frame_stack=stack, route_state=route
+    )
+    stats = {"episodes": 0, "clears": 0, "frame_stack": stack, "route_state": route}
     try:
         probe = AshCrownEnv(**env_kwargs)
+        base_obs_len = int(probe.obs_len)
         try:
             policies = [HeuristicPolicy(probe.layout) for _ in range(int(n_envs))]
         finally:
@@ -112,11 +124,11 @@ def collect(
         obs, infos = vec.reset()
         collected = 0
         while collected < int(steps):
-            # The demonstrator reads the *raw* frame (single-frame layout); only
-            # the stored/gathered observation carries the history.
-            raw = _raw_frame(obs)
-            actions_batch = _label_batch(policies, raw, infos, int(n_envs))
-            observations.append(raw)
+            # The demonstrator reads the *base* frame (no feature block); the
+            # stored row keeps the full appended observation.
+            newest = _newest_frame(obs)
+            actions_batch = _label_batch(policies, newest[:, :base_obs_len], infos, int(n_envs))
+            observations.append(newest)
             actions.append(actions_batch)
             episodes.append(counters.copy())
             collected += int(n_envs)
@@ -142,8 +154,8 @@ def collect(
     )
 
 
-def _raw_frame(obs: Any) -> np.ndarray:
-    """The newest raw frame of a (possibly stacked) batched observation."""
+def _newest_frame(obs: Any) -> np.ndarray:
+    """The newest (raw or appended) frame of a batched observation."""
     values = np.asarray(obs, dtype=np.float32)
     if values.ndim == 3:  # (n_envs, frame_stack, obs_len)
         return values[:, -1, :].copy()
@@ -179,17 +191,22 @@ def collect_dagger(
     stochastic: bool = True,
     frame_stack: int = 1,
     episode_offset: int = 0,
+    route_state: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Roll ``model`` and label its own visited states with the heuristic (DAgger)."""
     observations: list[np.ndarray] = []
     actions: list[np.ndarray] = []
     episodes: list[np.ndarray] = []
     stack = resolve_frame_stack(frame_stack)
+    route = bool(route_state)
     counters = np.zeros(int(n_envs), dtype=np.int64) + int(episode_offset)
-    vec = make_vec_env(int(n_envs), seed=int(seed), env_kwargs=env_kwargs, frame_stack=stack)
-    stats = {"episodes": 0, "clears": 0, "frame_stack": stack}
+    vec = make_vec_env(
+        int(n_envs), seed=int(seed), env_kwargs=env_kwargs, frame_stack=stack, route_state=route
+    )
+    stats = {"episodes": 0, "clears": 0, "frame_stack": stack, "route_state": route}
     try:
         probe = AshCrownEnv(**env_kwargs)
+        base_obs_len = int(probe.obs_len)
         try:
             policies = [HeuristicPolicy(probe.layout) for _ in range(int(n_envs))]
         finally:
@@ -197,8 +214,8 @@ def collect_dagger(
         obs, infos = vec.reset()
         collected = 0
         while collected < int(steps):
-            raw = _raw_frame(obs)
-            labels = _label_batch(policies, raw, infos, int(n_envs))
+            newest = _newest_frame(obs)
+            labels = _label_batch(policies, newest[:, :base_obs_len], infos, int(n_envs))
             # The executed action comes from the *policy*, the label from the
             # demonstrator; only the label is learned.
             executed = np.stack(
@@ -207,7 +224,7 @@ def collect_dagger(
                     for index in range(int(n_envs))
                 ]
             ).astype(np.int64)
-            observations.append(raw)
+            observations.append(newest)
             actions.append(labels)
             episodes.append(counters.copy())
             collected += int(n_envs)
@@ -270,22 +287,30 @@ def fit(
     weights: list[np.ndarray] | None = None,
     frame_stack: int = 1,
     stack_index: np.ndarray | None = None,
+    route_state: bool = False,
+    action_mask: bool = False,
 ) -> PPO:
     """Fit the policy's action heads to ``actions`` by (weighted) cross-entropy.
 
     ``stack_index`` (from :func:`~ashcrown_rl.history.stack_indices`) turns the
     stored **raw** observations into the ``(k, obs_len)`` windows the policy was
-    trained on; without it the rows are fed single-frame.
+    trained on; without it the rows are fed single-frame. With ``route_state``
+    the stored rows carry the appended feature block, and with ``action_mask``
+    the policy's move head is masked during fitting.
     """
     stack = resolve_frame_stack(frame_stack)
     if model is None:
         env_kwargs = {"level": 1, "frame_skip": 4, "max_ticks": 600}
         vec = make_training_vec_env(
-            n_envs=1, seed=int(seed), env_kwargs=env_kwargs, frame_stack=stack
+            n_envs=1,
+            seed=int(seed),
+            env_kwargs=env_kwargs,
+            frame_stack=stack,
+            route_state=route_state,
         )
         try:
             model = PPO(
-                "MlpPolicy",
+                policy_spec(action_mask),
                 vec,
                 device=device,
                 seed=int(seed),
@@ -313,7 +338,14 @@ def fit(
             # (B, k, obs_len) — the flattening extractor turns each row into
             # k x obs_len inputs, exactly as the training vector env does.
             window = stack_index[batch] if stack_index is not None else batch
-            heads = model.policy.get_distribution(obs_tensor[window]).distribution
+            # Fitting is unmasked (the student must match every expert label,
+            # including the NavMap's optimistic steps); the move mask applies at
+            # action-selection time, not while learning the label distribution.
+            getter = (
+                getattr(model.policy, "unmasked_distribution", None)
+                or model.policy.get_distribution
+            )
+            heads = getter(obs_tensor[window]).distribution
             losses = []
             for index, head in enumerate(heads):
                 log_prob = head.log_prob(action_tensor[batch, index])
@@ -358,6 +390,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="observation history length k (docs/07 §5.7; default 4)",
     )
+    parser.add_argument(
+        "--route-state",
+        action="store_true",
+        help="append the RL-9 route-state feature block to the observation",
+    )
+    parser.add_argument(
+        "--action-mask",
+        action="store_true",
+        help="mask the move head with move_legal (requires --route-state)",
+    )
     parser.add_argument("--device", default="cpu")
     parser.add_argument(
         "--weight-cap",
@@ -396,6 +438,10 @@ def main(argv: list[str] | None = None) -> int:
     }
     net_arch = [int(value) for value in str(args.net_arch).replace(",", " ").split()]
     stack = resolve_frame_stack(args.frame_stack)
+    route = bool(args.route_state)
+    if args.action_mask and not route:
+        print("BC_FAIL ValueError: --action-mask needs --route-state", file=sys.stderr)
+        return 2
     try:
         observations, actions, episode_ids, collect_stats = collect(
             n_envs=args.n_envs,
@@ -403,6 +449,7 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             env_kwargs=env_kwargs,
             frame_stack=stack,
+            route_state=route,
         )
         stack_index = stack_indices(episode_ids, stack)
         probe = AshCrownEnv(**env_kwargs)
@@ -448,6 +495,8 @@ def main(argv: list[str] | None = None) -> int:
             weights=weights if args.weight_cap > 1.0 else None,
             frame_stack=stack,
             stack_index=stack_index,
+            route_state=route,
+            action_mask=args.action_mask,
         )
         for round_index in range(int(args.dagger_rounds)):
             new_obs, new_actions, new_episodes, stats = collect_dagger(
@@ -459,6 +508,7 @@ def main(argv: list[str] | None = None) -> int:
                 stochastic=not args.dagger_deterministic,
                 frame_stack=stack,
                 episode_offset=int(episode_ids.max()) + 1 if episode_ids.size else 0,
+                route_state=route,
             )
             observations = np.concatenate([observations, new_obs])
             actions = np.concatenate([actions, new_actions])
@@ -491,6 +541,8 @@ def main(argv: list[str] | None = None) -> int:
                 weights=weights if args.weight_cap > 1.0 else None,
                 frame_stack=stack,
                 stack_index=stack_index,
+                route_state=route,
+                action_mask=args.action_mask,
             )
     except (ProtocolError, OSError, ValueError) as exc:
         print(f"BC_FAIL {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -515,6 +567,7 @@ def main(argv: list[str] | None = None) -> int:
                 "samples": int(len(observations)),
                 "frame_stack": int(stack),
                 "policy_obs_len": policy_obs_len(int(observations.shape[1]), stack),
+                **feature_config(route_state=route, action_mask=args.action_mask),
                 "epochs": int(args.epochs),
                 "weight_cap": float(args.weight_cap),
                 "dagger_rounds": int(args.dagger_rounds),
