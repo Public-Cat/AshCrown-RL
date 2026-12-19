@@ -45,6 +45,14 @@ from .route_state import (
     route_policy_obs_len,
     wrap_route_state,
 )
+from .toy import (
+    GAMMA_DEFAULT,
+    MOVE_CLEAR_OFFSET,
+    MOVE_CLEAR_SIZE,
+    toy_feature_config,
+    toy_policy_obs_len,
+    wrap_toy,
+)
 from .train import (
     CURVE_COLUMNS,
     METADATA_VERSION,
@@ -424,8 +432,66 @@ class MaskedActorCriticPolicy(ActorCriticPolicy):
         return self.action_dist.proba_distribution(action_logits=self.action_net(latent_pi))
 
 
-def policy_spec(action_mask: bool) -> Any:
-    """The SB3 policy (class or name) for a given ``--action-mask`` flag."""
+class ToyMaskedActorCriticPolicy(ActorCriticPolicy):
+    """ActorCriticPolicy whose move head is masked by ``move_clear`` (RL-10).
+
+    Reads the ``move_clear_1..8`` sub-block from the toy vector's compass prefix
+    (offset [constant MOVE_CLEAR_OFFSET]) and prepends a stay-always-legal entry
+    to get the 9-entry move mask, then sets the move head's logits for blocked
+    moves to ``-inf`` before the MultiCategorical distribution is built (all-
+    blocked falls back to the unmasked logits). The attack head is never masked
+    and the action space stays ``MultiDiscrete([9, 2])``.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        if not isinstance(self.action_space, spaces.MultiDiscrete):
+            raise ValueError("ToyMaskedActorCriticPolicy needs a MultiDiscrete action space")
+        nvec = [int(value) for value in self.action_space.nvec]
+        if nvec[0] != MOVE_CLEAR_SIZE + 1:
+            raise ValueError(f"move head size {nvec[0]} != move_clear size + 1")
+        self._move_mask: th.Tensor | None = None
+
+    def _extract_move_mask(self, obs: th.Tensor) -> th.Tensor:
+        """The ``(B, 9)`` move mask: stay (always 1) + the 8 ``move_clear`` flags."""
+        flat = obs.reshape(obs.shape[0], -1)
+        clear = flat[:, MOVE_CLEAR_OFFSET : MOVE_CLEAR_OFFSET + MOVE_CLEAR_SIZE]
+        stay = th.ones((obs.shape[0], 1), device=obs.device)
+        return th.cat([stay, clear], dim=1)
+
+    def _get_action_dist_from_latent(self, latent_pi: th.Tensor) -> Any:
+        mean_actions = self.action_net(latent_pi)
+        mask = self._move_mask
+        if mask is not None:
+            move = mean_actions[:, : MOVE_CLEAR_SIZE + 1]
+            legal = mask > 0.5
+            any_legal = legal.any(dim=1, keepdim=True)
+            masked = th.where(legal, move, th.full_like(move, float("-inf")))
+            masked = th.where(any_legal.expand_as(masked), masked, move)
+            mean_actions = th.cat([masked, mean_actions[:, MOVE_CLEAR_SIZE + 1 :]], dim=1)
+        return self.action_dist.proba_distribution(action_logits=mean_actions)
+
+    def forward(
+        self, obs: th.Tensor, deterministic: bool = False
+    ) -> tuple[th.Tensor, th.Tensor, th.Tensor]:
+        self._move_mask = self._extract_move_mask(obs)
+        return super().forward(obs, deterministic)
+
+    def evaluate_actions(
+        self, obs: th.Tensor, actions: th.Tensor
+    ) -> tuple[th.Tensor, th.Tensor, th.Tensor | None]:
+        self._move_mask = self._extract_move_mask(obs)
+        return super().evaluate_actions(obs, actions)
+
+    def get_distribution(self, obs: th.Tensor) -> Any:
+        self._move_mask = self._extract_move_mask(obs)
+        return super().get_distribution(obs)
+
+
+def policy_spec(action_mask: bool, toy_mask: bool = False) -> Any:
+    """The SB3 policy (class or name) for a given ``--action-mask``/``--toy-mask``."""
+    if toy_mask:
+        return ToyMaskedActorCriticPolicy
     return MaskedActorCriticPolicy if bool(action_mask) else "MlpPolicy"
 
 
@@ -441,23 +507,40 @@ def make_training_vec_env(
     shaping: Mapping[str, float] | None = None,
     frame_stack: int = 1,
     route_state: bool = False,
+    toy: bool = False,
+    toy_gamma: float = GAMMA_DEFAULT,
 ) -> Sb3AshCrownVecEnv:
     """Build the SB3 vector env (optionally level-scheduled, shaped, stacked)."""
     kwargs = dict(env_kwargs)
     stack = resolve_frame_stack(frame_stack)
     route = bool(route_state)
+    toy_on = bool(toy)
+    gamma = float(toy_gamma)
     shaping_active = any(float(value) for value in dict(shaping or {}).values())
     if not levels and not shaping_active:
         return Sb3AshCrownVecEnv(
             make_vec_env(
-                int(n_envs), seed=int(seed), env_kwargs=kwargs, frame_stack=stack, route_state=route
+                int(n_envs),
+                seed=int(seed),
+                env_kwargs=kwargs,
+                frame_stack=stack,
+                route_state=route,
+                toy=toy_on,
+                toy_gamma=gamma,
             )
         )
     # Mixed-level training: every auto-reset draws the next level of the
     # schedule, so the level cannot be pinned by the rollout loop.
     env_fns = [
         _curriculum_worker_factory(
-            dict(kwargs), int(worker_seed), list(levels or []), shaping, stack, route
+            dict(kwargs),
+            int(worker_seed),
+            list(levels or []),
+            shaping,
+            stack,
+            route,
+            toy_on,
+            gamma,
         )
         for worker_seed in worker_seeds(int(seed), int(n_envs))
     ]
@@ -486,12 +569,16 @@ def _curriculum_worker_factory(
     shaping: Mapping[str, float] | None = None,
     frame_stack: int = 1,
     route_state: bool = False,
+    toy: bool = False,
+    toy_gamma: float = GAMMA_DEFAULT,
 ) -> Any:
     """Picklable ``env_fn`` building a level-scheduled, shaped, stacked worker env."""
     seed_sequence = np.random.SeedSequence(worker_seed)
     shaping_kwargs = dict(shaping or {})
     stack = resolve_frame_stack(frame_stack)
     route = bool(route_state)
+    toy_on = bool(toy)
+    gamma = float(toy_gamma)
 
     def _factory() -> Any:
         seeder = SeededAshCrownEnv(AshCrownEnv(**kwargs), seed_sequence)
@@ -502,6 +589,8 @@ def _curriculum_worker_factory(
         # stack so every stacked frame carries it; the shaping wrapper reads the
         # base region (which is unaffected by the appended block).
         env = wrap_route_state(env, route)
+        # The toy vector replaces the raw frame (also inside the stack).
+        env = wrap_toy(env, toy_on, gamma=gamma)
         # Outermost: the stack is the published observation, the shaping
         # potential keeps reading the raw frame.
         return wrap_frame_stack(env, stack)
@@ -530,6 +619,9 @@ def train_ppo(
     frame_stack: int = 1,
     route_state: bool = False,
     action_mask: bool = False,
+    toy: bool = False,
+    toy_gamma: float = GAMMA_DEFAULT,
+    toy_mask: bool = False,
     save_freq: int = 100_000,
     eval_seeds: Mapping[str, Any] | None = None,
     git_paths: Mapping[str, str | Path] | None = None,
@@ -537,8 +629,14 @@ def train_ppo(
     """Train PPO and write checkpoints, their metadata and the curve CSV."""
     if action_mask and not route_state:
         raise ValueError("--action-mask needs --route-state (move_legal comes from the features)")
+    if toy_mask and not toy:
+        raise ValueError("--toy-mask needs --toy (move_clear comes from the compass)")
+    if route_state and toy:
+        raise ValueError("--route-state and --toy are mutually exclusive")
     started = datetime.now(UTC).isoformat(timespec="seconds")
     route = bool(route_state)
+    toy_on = bool(toy)
+    gamma = float(toy_gamma)
     vec = make_training_vec_env(
         n_envs=int(n_envs),
         seed=int(seed),
@@ -547,6 +645,8 @@ def train_ppo(
         shaping=shaping,
         frame_stack=frame_stack,
         route_state=route,
+        toy=toy_on,
+        toy_gamma=gamma,
     )
     metadata_factory: Callable[[int], dict[str, Any]]
     try:
@@ -566,18 +666,25 @@ def train_ppo(
             # product and both halves are recorded.
             "frame_stack": resolve_frame_stack(frame_stack),
         }
-        if route:
+        if toy_on:
+            pins["policy_obs_len"] = toy_policy_obs_len(pins["frame_stack"])
+        elif route:
             pins["policy_obs_len"] = route_policy_obs_len(pins["obs_len"], pins["frame_stack"])
         else:
             pins["policy_obs_len"] = policy_obs_len(pins["obs_len"], pins["frame_stack"])
 
         def metadata_factory(steps: int) -> dict[str, Any]:
+            feature_pins = (
+                toy_feature_config(toy=toy_on, toy_mask=toy_mask)
+                if toy_on
+                else feature_config(route_state=route, action_mask=action_mask)
+            )
             return {
                 "version": METADATA_VERSION,
                 "created": datetime.now(UTC).isoformat(timespec="seconds"),
                 "checkpoint": "",
                 **pins,
-                **feature_config(route_state=route, action_mask=action_mask),
+                **feature_pins,
                 "frame_skip": int(env_kwargs.get("frame_skip", 4)),
                 "env": dict(env_kwargs),
                 "seeds": dict(eval_seeds or {}),
@@ -587,6 +694,7 @@ def train_ppo(
                 "command": str(command),
                 "algorithm": dict(algorithm),
                 "shaping": dict(shaping or {}),
+                "toy_gamma": float(toy_gamma),
                 "init_checkpoint": str(init_checkpoint or ""),
                 "bc_anchor": str(bc_anchor or ""),
                 "bc_coef": float(bc_coef),
@@ -605,7 +713,7 @@ def train_ppo(
             else {}
         )
         model = model_class(
-            policy_spec(action_mask),
+            policy_spec(action_mask, toy_mask),
             vec,
             device=device,
             seed=int(seed),
@@ -652,6 +760,7 @@ __all__ = [
     "MaskedActorCriticPolicy",
     "MetadataCheckpointCallback",
     "Sb3AshCrownVecEnv",
+    "ToyMaskedActorCriticPolicy",
     "TrainingCurveCallback",
     "make_training_vec_env",
     "policy_spec",

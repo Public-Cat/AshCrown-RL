@@ -51,8 +51,10 @@ from .launch import (
     default_game_project,
 )
 from .protocol import (
+    DEFAULT_ENEMY_LIMIT,
     DEFAULT_EXPOSE_PORTAL,
     DEFAULT_OBS_BLOCKED,
+    DEFAULT_OBS_COMPASS,
     DEFAULT_OBS_GRID,
     DEFAULT_OBS_GRID_RADIUS,
     DEFAULT_PERCEPTION_PX,
@@ -80,7 +82,15 @@ MODES: tuple[str, ...] = ("level", "run")
 MERCHANT_POLICIES: tuple[str, ...] = ("none", "auto_heal")
 #: Reset options ``docs/07`` §9.2 allows the caller to override.
 RESET_OPTIONS: frozenset[str] = frozenset(
-    {"level", "character", "max_ticks", "reward_profile", "reward_overrides", "merchant_policy"}
+    {
+        "level",
+        "character",
+        "max_ticks",
+        "reward_profile",
+        "reward_overrides",
+        "merchant_policy",
+        "enemy_limit",
+    }
 )
 
 
@@ -101,6 +111,8 @@ class AshCrownEnv(gym.Env):
         perception_px: float = DEFAULT_PERCEPTION_PX,
         expose_portal: bool = DEFAULT_EXPOSE_PORTAL,
         obs_blocked: bool = DEFAULT_OBS_BLOCKED,
+        obs_compass: bool = DEFAULT_OBS_COMPASS,
+        enemy_limit: int = DEFAULT_ENEMY_LIMIT,
         reward_profile: str = "combat",
         reward_overrides: Mapping[str, float] | None = None,
         max_ticks: int | None = None,
@@ -158,6 +170,10 @@ class AshCrownEnv(gym.Env):
         self.perception_px = float(perception_px)
         self.expose_portal = bool(expose_portal)
         self.obs_blocked = bool(obs_blocked)
+        self.obs_compass = bool(obs_compass)
+        self.enemy_limit = int(enemy_limit)
+        if self.enemy_limit < -1:
+            raise ValueError(f"enemy_limit={enemy_limit!r} must be >= -1")
         self.reward_profile = str(reward_profile)
         self.reward_overrides = dict(reward_overrides or {})
         # The cap default follows the mode (``docs/07`` §4.2): 5 game-minutes for
@@ -342,6 +358,9 @@ class AshCrownEnv(gym.Env):
         reward_profile = str(overrides.get("reward_profile", self.reward_profile))
         reward_overrides = overrides.get("reward_overrides", self.reward_overrides)
         merchant_policy = overrides.get("merchant_policy", self.merchant_policy)
+        enemy_limit = int(overrides.get("enemy_limit", self.enemy_limit))
+        if enemy_limit < -1:
+            raise ValueError(f"enemy_limit={enemy_limit!r} must be >= -1")
         if merchant_policy is not None and str(merchant_policy) not in MERCHANT_POLICIES:
             raise ValueError(
                 f"merchant_policy={merchant_policy!r} is not implemented: "
@@ -361,6 +380,8 @@ class AshCrownEnv(gym.Env):
             perception_px=self.perception_px,
             expose_portal=self.expose_portal,
             obs_blocked=self.obs_blocked,
+            obs_compass=self.obs_compass,
+            enemy_limit=enemy_limit,
             reward_profile=reward_profile,
             reward_overrides=dict(reward_overrides or {}),
             hash_every_ticks=self.hash_every_ticks,
@@ -529,14 +550,21 @@ class AshCrownEnv(gym.Env):
 
     # -- observation config -------------------------------------------------- #
     def observation_config(self) -> dict[str, Any]:
-        """The observation config this env requested (and the handshake pins)."""
-        return {
+        """The observation config this env requested (and the handshake pins).
+
+        ``obs_compass`` is omitted while false so the default config (and its
+        layout hash) stays byte-identical to the pre-RL-10 build.
+        """
+        config: dict[str, Any] = {
             "obs_grid": bool(self.obs_grid),
             "obs_grid_radius": int(self.obs_grid_radius),
             "perception_px": float(self.perception_px),
             "expose_portal": bool(self.expose_portal),
             "obs_blocked": bool(self.obs_blocked),
         }
+        if self.obs_compass:
+            config["obs_compass"] = True
+        return config
 
     def _obs_args(self) -> tuple[str, ...]:
         """Engine CLI flags that pre-configure the handshake layout (RL-6)."""
@@ -546,6 +574,7 @@ class AshCrownEnv(gym.Env):
             f"--rl-perception-px={float(self.perception_px)}",
             f"--rl-expose-portal={'true' if self.expose_portal else 'false'}",
             f"--rl-obs-blocked={'true' if self.obs_blocked else 'false'}",
+            f"--rl-obs-compass={'true' if self.obs_compass else 'false'}",
         )
 
     # -- convenience -------------------------------------------------------- #

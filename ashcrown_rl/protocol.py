@@ -72,6 +72,10 @@ PERCEPTION_PX_MAX = 5000.0
 #: Portal bearing assist (``docs/07`` §5.7) and the optional blocked channel.
 DEFAULT_EXPOSE_PORTAL = True
 DEFAULT_OBS_BLOCKED = False
+#: Optional compass route/goal block (RL-10, ``docs/07`` §5.9), off by default.
+DEFAULT_OBS_COMPASS = False
+#: Enemy spawn cap (RL-10): -1 = every plan spawn, >= 0 = the N closest spawns.
+DEFAULT_ENEMY_LIMIT = -1
 DEFAULT_HASH_EVERY_TICKS = 60
 DEFAULT_CHARACTER = "warrior"
 DEFAULT_MODE = "level"
@@ -340,6 +344,15 @@ def verify_handshake(
                     f"handshake observation_config[{key!r}]={published[key]!r} "
                     f"but {value!r} was requested"
                 )
+        # ``obs_compass`` is optional (published only when true, RL-10): the
+        # engine and the caller must still agree when either mentions it.
+        requested_compass = bool(expected_obs_config.get("obs_compass", False))
+        published_compass = bool(actual_config.get("obs_compass", False))
+        if requested_compass != published_compass:
+            raise ProtocolMismatch(
+                "handshake observation_config[obs_compass]="
+                f"{published_compass!r} but {requested_compass!r} was requested"
+            )
     pinned_hash = expected_layout_hash
     if pinned_hash is None:
         contract_hash = contract.get("layout_hash")
@@ -548,6 +561,8 @@ class AshCrownClient:
         perception_px: float | None = None,
         expose_portal: bool | None = None,
         obs_blocked: bool | None = None,
+        obs_compass: bool | None = None,
+        enemy_limit: int = DEFAULT_ENEMY_LIMIT,
         reward_profile: str = DEFAULT_REWARD_PROFILE,
         reward_overrides: Mapping[str, float] | None = None,
         hash_every_ticks: int = DEFAULT_HASH_EVERY_TICKS,
@@ -576,6 +591,8 @@ class AshCrownClient:
             expose_portal = bool(published.get("expose_portal", DEFAULT_EXPOSE_PORTAL))
         if obs_blocked is None:
             obs_blocked = bool(published.get("obs_blocked", DEFAULT_OBS_BLOCKED))
+        if obs_compass is None:
+            obs_compass = bool(published.get("obs_compass", DEFAULT_OBS_COMPASS))
         payload: dict[str, Any] = {
             "cmd": "reset",
             "mode": mode,
@@ -587,6 +604,8 @@ class AshCrownClient:
             "perception_px": float(perception_px),
             "expose_portal": bool(expose_portal),
             "obs_blocked": bool(obs_blocked),
+            "obs_compass": bool(obs_compass),
+            "enemy_limit": int(enemy_limit),
             "reward_profile": reward_profile,
             "reward_overrides": dict(reward_overrides or {}),
             "hash_every_ticks": int(hash_every_ticks),
@@ -694,6 +713,8 @@ __all__ = [
     "DEFAULT_MODE",
     "DEFAULT_EXPOSE_PORTAL",
     "DEFAULT_OBS_BLOCKED",
+    "DEFAULT_OBS_COMPASS",
+    "DEFAULT_ENEMY_LIMIT",
     "DEFAULT_OBS_GRID",
     "DEFAULT_OBS_GRID_RADIUS",
     "DEFAULT_PERCEPTION_PX",

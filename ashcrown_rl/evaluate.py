@@ -59,6 +59,7 @@ from .history import DEFAULT_FRAME_STACK, ObsStack, episode_marker, resolve_fram
 from .protocol import ProtocolError
 from .route_state import FEATURE_SCHEMA, feature_schema_from, wrap_route_state
 from .spaces import Layout
+from .toy import GAMMA_DEFAULT, TOY_SCHEMA, wrap_toy
 
 #: Window over which the ``stuck`` diagnostic is measured (game seconds).
 STUCK_WINDOW_S = 2.0
@@ -202,6 +203,7 @@ class EpisodeMetrics:
     stuck_windows: int = 0
     windows: int = 0
     policy: str = ""
+    telemetry: dict[str, Any] = field(default_factory=dict)
 
     @property
     def cleared(self) -> bool:
@@ -250,6 +252,7 @@ class EpisodeMetrics:
             "stuck_windows": self.stuck_windows,
             "windows": self.windows,
             "state_hash": self.state_hash,
+            "telemetry": dict(self.telemetry),
         }
         if include_hashes:
             payload["hashes"] = list(self.hashes)
@@ -302,8 +305,9 @@ def run_episode(
         window_damage += float(events.get("damage_dealt", 0.0)) + float(
             events.get("damage_taken", 0.0)
         )
-        player = layout.player_features(obs)
-        travel += float(np.hypot(*player.velocity_px)) * frame_skip / 60.0
+        if not getattr(env, "is_toy", False):
+            player = layout.player_features(obs)
+            travel += float(np.hypot(*player.velocity_px)) * frame_skip / 60.0
         if record_hashes:
             metrics.hashes.append(str(info.get("state_hash", "")))
         if metrics.game_seconds - window_start >= STUCK_WINDOW_S:
@@ -326,6 +330,7 @@ def run_episode(
             metrics.kills = int(info.get("kills", 0))
             metrics.player_hp = float(info.get("hp", 0.0))
             metrics.state_hash = str(info.get("state_hash", ""))
+            metrics.telemetry = dict(info.get("telemetry") or {})
             break
         if max_steps is not None and metrics.steps >= int(max_steps):
             metrics.truncated = True
@@ -510,19 +515,32 @@ def _resolve_feature_contract(
     checkpoint: str,
     feature_schema: str | None,
     action_mask: bool | None,
-) -> tuple[str, bool]:
-    """Resolve the RL-9 route-state contract for ``checkpoint``.
+    toy_mask: bool | None = None,
+) -> tuple[str, bool, bool]:
+    """Resolve the route-state / toy feature contract for ``checkpoint``.
 
     ``None`` means auto-detect from the sidecar; an explicit value pins the
     contract and a mismatch is then refused by :func:`~ashcrown_rl.train.load_policy`.
     """
-    from .train import checkpoint_action_mask, checkpoint_feature_schema  # noqa: PLC0415
+    from .train import (
+        checkpoint_action_mask,
+        checkpoint_feature_schema,
+        checkpoint_toy_mask,
+    )
 
     schema = feature_schema_from(checkpoint_feature_schema(checkpoint))
     if feature_schema is not None:
         schema = feature_schema_from(feature_schema)
     mask = bool(checkpoint_action_mask(checkpoint)) if action_mask is None else bool(action_mask)
-    return schema, mask
+    tmask = bool(checkpoint_toy_mask(checkpoint)) if toy_mask is None else bool(toy_mask)
+    return schema, mask, tmask
+
+
+def _wrap_feature_env(env: AshCrownEnv, schema: str, toy_gamma: float = GAMMA_DEFAULT) -> Any:
+    """Wrap a raw env with the toy or route-state feature wrapper by schema."""
+    if schema == TOY_SCHEMA:
+        return wrap_toy(env, True, gamma=float(toy_gamma))
+    return wrap_route_state(env, schema)
 
 
 class EvaluationTimeout(RuntimeError):
@@ -562,9 +580,10 @@ def _ppo_chunk(payload: Mapping[str, Any], out: Any) -> None:  # pragma: no cove
             watchdog: threading.Timer | None = None
             try:
                 if env is None or policy is None:
-                    env = wrap_route_state(
+                    env = _wrap_feature_env(
                         AshCrownEnv(**dict(payload["env_kwargs"])),
-                        payload.get("feature_schema"),
+                        str(payload.get("feature_schema") or "none"),
+                        float(payload.get("toy_gamma", GAMMA_DEFAULT)),
                     )
                     policy = resolve_policy(
                         "ppo",
@@ -777,6 +796,8 @@ def evaluate_ppo(
     frame_stack: int | None = None,
     feature_schema: str | None = None,
     action_mask: bool | None = None,
+    toy_mask: bool | None = None,
+    toy_gamma: float = GAMMA_DEFAULT,
     progress: bool = True,
 ) -> dict[str, Any]:
     """Fixed-seed PPO evaluation, optionally over ``workers`` processes.
@@ -788,9 +809,9 @@ def evaluate_ppo(
     exceeds them is killed with its Godot children and its seeds are reported as
     ``timeout`` failures instead of hanging the run.
 
-    The RL-9 route-state contract (``feature_schema`` / ``action_mask``) is
-    auto-detected from the checkpoint sidecar unless the caller pins it; a
-    mismatch is refused by the loader.
+    The route-state / toy feature contract (``feature_schema`` /
+    ``action_mask`` / ``toy_mask``) is auto-detected from the checkpoint sidecar
+    unless the caller pins it; a mismatch is refused by the loader.
     """
     started_wall = datetime.now(UTC).isoformat(timespec="seconds")
     clock = time.perf_counter()
@@ -800,10 +821,13 @@ def evaluate_ppo(
 
         frame_stack = checkpoint_frame_stack(checkpoint)
     stack_size = resolve_frame_stack(frame_stack)
-    schema, mask = _resolve_feature_contract(checkpoint, feature_schema, action_mask)
+    schema, mask, tmask = _resolve_feature_contract(
+        checkpoint, feature_schema, action_mask, toy_mask
+    )
+    gamma = float(toy_gamma)
     failures: list[dict[str, Any]] = []
     if int(workers) <= 1:
-        env = wrap_route_state(AshCrownEnv(**dict(env_kwargs or {})), schema)
+        env = _wrap_feature_env(AshCrownEnv(**dict(env_kwargs or {})), schema, gamma)
         try:
             policy = resolve_policy(
                 "ppo", 0, env.layout, checkpoint=checkpoint, env=env, frame_stack=stack_size
@@ -846,6 +870,7 @@ def evaluate_ppo(
                 "seed_timeout": float(seed_timeout),
                 "frame_stack": stack_size,
                 "feature_schema": schema,
+                "toy_gamma": gamma,
             }
             for index, chunk in enumerate(chunks)
         ]
@@ -1110,6 +1135,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="evaluate with the masked move head (default: auto-detect)",
     )
+    parser.add_argument(
+        "--toy",
+        action="store_true",
+        help="evaluate with the RL-10 toy wrapper (obs_grid=false, obs_compass=true)",
+    )
+    parser.add_argument(
+        "--toy-mask",
+        action="store_true",
+        help="mask the move head with move_clear (--toy only)",
+    )
+    parser.add_argument(
+        "--obs-compass",
+        action="store_true",
+        help="enable the compass block (without --toy)",
+    )
+    parser.add_argument(
+        "--enemy-limit",
+        type=int,
+        default=-1,
+        help="enemy spawn cap (RL-10 curriculum; -1 = every plan spawn)",
+    )
     parser.add_argument("--game-project", default=None, help="game checkout (default: auto)")
     parser.add_argument("--godot-bin", default=None, help="godot binary (default: auto)")
     parser.add_argument("--out", default=None, help="write the JSON report here")
@@ -1129,11 +1175,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         "reward_profile": args.reward_profile,
         "godot_bin": args.godot_bin,
         "project": args.game_project,
+        "enemy_limit": args.enemy_limit,
     }
+    if args.toy or args.obs_compass:
+        env_kwargs["obs_compass"] = True
+    if args.toy:
+        env_kwargs["obs_grid"] = False
     try:
         if args.policy == "ppo":
             feature_schema = None
-            if args.route_state is True:
+            if args.toy:
+                feature_schema = TOY_SCHEMA
+            elif args.route_state is True:
                 feature_schema = FEATURE_SCHEMA
             elif args.route_state is False:
                 feature_schema = "none"
@@ -1150,6 +1203,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 startup_timeout=args.startup_timeout,
                 feature_schema=feature_schema,
                 action_mask=args.action_mask,
+                toy_mask=True if args.toy_mask else None,
             )
         else:
             report = evaluate(

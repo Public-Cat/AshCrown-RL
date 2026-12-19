@@ -39,6 +39,7 @@ PICKUPS = "pickups"
 HAZARDS = "hazards"
 MERCHANT = "merchant"
 EVENTS = "events"
+COMPASS = "compass"
 GRID = "grid"
 
 #: Nominal screen pixels per iso grid step (``FloorPlan.CELL`` in the game).

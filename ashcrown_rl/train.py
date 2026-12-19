@@ -70,6 +70,7 @@ import numpy as np
 from .env import AshCrownEnv
 from .history import policy_obs_len, resolve_frame_stack
 from .route_state import feature_hash_for, feature_schema_from, route_policy_obs_len
+from .toy import TOY_SCHEMA, toy_feature_hash_for, toy_policy_obs_len
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only, the extra is optional
     from stable_baselines3 import PPO
@@ -120,6 +121,13 @@ def git_commit(path: str | Path) -> str:
         return "unknown"
     commit = result.stdout.strip()
     return commit if result.returncode == 0 and commit else "unknown"
+
+
+def feature_hash_for_schema(schema: str) -> str:
+    """The feature hash for a resolved feature schema (route, toy or none)."""
+    if schema == TOY_SCHEMA:
+        return toy_feature_hash_for(schema)
+    return feature_hash_for(schema)
 
 
 def metadata_path(checkpoint: str | Path) -> Path:
@@ -194,6 +202,7 @@ def verify_metadata(
     feature_schema: str | None = None,
     feature_hash: str | None = None,
     action_mask: bool | None = None,
+    toy_mask: bool | None = None,
 ) -> None:
     """Refuse a checkpoint whose environment contract differs from the live one.
 
@@ -251,6 +260,10 @@ def verify_metadata(
             raise MetadataMismatch(
                 f"checkpoint action_mask {recorded} != requested {bool(action_mask)}"
             )
+    if toy_mask is not None:
+        recorded = bool(metadata.get("toy_mask", False))
+        if recorded != bool(toy_mask):
+            raise MetadataMismatch(f"checkpoint toy_mask {recorded} != requested {bool(toy_mask)}")
     if obs_len is not None:
         recorded_len = int(
             metadata.get("policy_obs_len")
@@ -258,11 +271,12 @@ def verify_metadata(
         )
         stack = int(metadata.get("frame_stack", 1) or 1)
         schema = feature_schema_from(metadata.get("feature_schema", "none"))
-        expected = (
-            route_policy_obs_len(int(obs_len), stack)
-            if schema != "none"
-            else policy_obs_len(int(obs_len), stack)
-        )
+        if schema == TOY_SCHEMA:
+            expected = toy_policy_obs_len(stack)
+        elif schema != "none":
+            expected = route_policy_obs_len(int(obs_len), stack)
+        else:
+            expected = policy_obs_len(int(obs_len), stack)
         if recorded_len != expected:
             raise MetadataMismatch(
                 f"checkpoint policy_obs_len {recorded_len} != live {expected}"
@@ -279,6 +293,7 @@ def load_policy(
     frame_stack: int | None = None,
     feature_schema: str | None = None,
     action_mask: bool | None = None,
+    toy_mask: bool | None = None,
 ) -> PPO:
     """Load a PPO checkpoint after verifying its metadata against ``env``.
 
@@ -300,6 +315,7 @@ def load_policy(
         mask = (
             bool(metadata.get("action_mask", False)) if action_mask is None else bool(action_mask)
         )
+        tmask = bool(metadata.get("toy_mask", False)) if toy_mask is None else bool(toy_mask)
         verify_metadata(
             metadata,
             protocol=env.hello.get("protocol"),
@@ -309,8 +325,9 @@ def load_policy(
             frame_stack=frame_stack,
             obs_len=env.obs_len,
             feature_schema=schema,
-            feature_hash=feature_hash_for(schema),
+            feature_hash=feature_hash_for_schema(schema),
             action_mask=mask,
+            toy_mask=tmask,
         )
     return Sb3PPO.load(str(checkpoint), device=device)
 
@@ -328,6 +345,11 @@ def checkpoint_feature_schema(checkpoint: str | Path) -> str:
 def checkpoint_action_mask(checkpoint: str | Path) -> bool:
     """Whether a checkpoint was trained with the masked (route-state) policy."""
     return bool(read_metadata(checkpoint).get("action_mask", False))
+
+
+def checkpoint_toy_mask(checkpoint: str | Path) -> bool:
+    """Whether a checkpoint was trained with the toy ``move_clear`` action mask."""
+    return bool(read_metadata(checkpoint).get("toy_mask", False))
 
 
 # --------------------------------------------------------------------------- #
@@ -535,6 +557,8 @@ __all__ = [
     "checkpoint_action_mask",
     "checkpoint_feature_schema",
     "checkpoint_frame_stack",
+    "checkpoint_toy_mask",
+    "feature_hash_for_schema",
     "git_commit",
     "load_policy",
     "metadata_path",

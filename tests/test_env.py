@@ -252,6 +252,7 @@ def test_unknown_reset_option_is_rejected() -> None:
             "reward_profile",
             "reward_overrides",
             "merchant_policy",
+            "enemy_limit",
         }
     finally:
         env.close()
@@ -376,6 +377,7 @@ def test_config_validation() -> None:
             "--rl-perception-px=900.0",
             "--rl-expose-portal=true",
             "--rl-obs-blocked=false",
+            "--rl-obs-compass=false",
         )
     finally:
         env.close()

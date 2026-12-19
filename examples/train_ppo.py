@@ -112,6 +112,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="mask the move head with move_legal (requires --route-state)",
     )
+    parser.add_argument(
+        "--toy",
+        action="store_true",
+        help="use the RL-10 toy wrapper (obs_grid=false, obs_compass=true)",
+    )
+    parser.add_argument(
+        "--toy-mask",
+        action="store_true",
+        help="mask the move head with move_clear (requires --toy)",
+    )
+    parser.add_argument(
+        "--obs-compass",
+        action="store_true",
+        help="enable the compass block (RL-10)",
+    )
+    parser.add_argument(
+        "--enemy-limit",
+        type=int,
+        default=-1,
+        help="enemy spawn cap (RL-10 curriculum; -1 = every plan spawn)",
+    )
     parser.add_argument("--n-steps", type=int, default=2048, help="rollout steps per env")
     parser.add_argument("--batch-size", type=int, default=512, help="PPO minibatch size")
     parser.add_argument("--learning-rate", type=float, default=3e-4)
@@ -203,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         "obs_grid_radius": args.obs_grid_radius,
         "perception_px": args.perception_px,
         "obs_blocked": bool(args.obs_blocked),
+        "enemy_limit": args.enemy_limit,
         "godot_bin": args.godot_bin,
         "project": args.game_project,
     }
@@ -214,6 +236,10 @@ def main(argv: list[str] | None = None) -> int:
         env_kwargs["obs_grid"] = _bool(args.obs_grid)
     if _bool(args.expose_portal) is not None:
         env_kwargs["expose_portal"] = _bool(args.expose_portal)
+    if args.toy or args.obs_compass:
+        env_kwargs["obs_compass"] = True
+    if args.toy:
+        env_kwargs["obs_grid"] = False
     levels = _parse_levels(args.curriculum)
     net_arch = _parse_net_arch(args.net_arch)
     algorithm = {
@@ -257,6 +283,8 @@ def main(argv: list[str] | None = None) -> int:
         frame_stack=resolve_frame_stack(args.frame_stack),
         route_state=bool(args.route_state),
         action_mask=bool(args.action_mask),
+        toy=bool(args.toy),
+        toy_mask=bool(args.toy_mask),
         save_freq=args.save_freq,
         eval_seeds={
             "train_master": int(args.seed),
