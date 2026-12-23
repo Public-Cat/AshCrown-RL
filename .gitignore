@@ -28,3 +28,6 @@ artifacts/
 .DS_Store
 .idea/
 .vscode/
+
+# Released agent weights (Git LFS, see .gitattributes)
+!models/*.pt

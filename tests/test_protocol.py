@@ -506,6 +506,67 @@ def test_close_without_start_is_a_no_op() -> None:
     assert process.ready is None
 
 
+def test_log_reads_are_safe_while_lines_are_appended() -> None:
+    """Concurrent log appends never make a read raise ``RuntimeError``."""
+    process = GodotProcess(LaunchConfig())
+    stop = threading.Event()
+    ready_line = "RL_READY " + json.dumps({"port": 4321})
+    appended = 0
+
+    def writer() -> None:
+        nonlocal appended
+        while not stop.is_set():
+            line = ready_line if appended % 4 == 0 else f"log line {appended}"
+            process._stdout.append(line)
+            process._stderr.append(f"stderr line {appended}")
+            appended += 1
+
+    thread = threading.Thread(target=writer, daemon=True)
+    thread.start()
+    try:
+        for _ in range(2000):
+            payload = process._read_ready_line()
+            assert payload is None or payload["port"] == 4321
+            assert isinstance(process.stdout_tail, str)
+            assert isinstance(process.stderr_tail, str)
+    finally:
+        stop.set()
+        thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert appended > 0
+
+
+def test_wait_ready_failure_terminates_and_reaps_the_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure after spawning never leaves the dummy child running or zombie."""
+    binary = tmp_path / "ashcrown.x86_64"
+    binary.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
+    binary.chmod(0o755)
+    process = GodotProcess(
+        LaunchConfig(exported_binary=binary, startup_timeout_sec=30, shutdown_timeout_sec=5)
+    )
+    child_pids: list[int] = []
+
+    def fail_wait_ready() -> dict[str, Any]:
+        assert process._process is not None
+        child_pids.append(process._process.pid)
+        raise GodotProcessError("simulated readiness failure")
+
+    monkeypatch.setattr(process, "_wait_ready", fail_wait_ready)
+    with pytest.raises(GodotProcessError, match="simulated readiness failure"):
+        process.start()
+    assert child_pids, "the dummy child was spawned before the failure"
+    assert process._process is None
+    assert process._readers == []
+    pid = child_pids[0]
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    process.close()
+
+
 # --------------------------------------------------------------------------- #
 # Live engine (integration)
 # --------------------------------------------------------------------------- #

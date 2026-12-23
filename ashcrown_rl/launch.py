@@ -124,6 +124,14 @@ class LaunchConfig:
     obs_config: dict[str, Any] | None = None
     env: dict[str, str] = field(default_factory=dict)
     scene_override_fallback: bool = True
+    #: Run the engine headless (the deterministic lockstep default). ``False``
+    #: opens a real window or records a movie (see :attr:`movie`).
+    headless: bool = True
+    #: Path passed to Godot's ``--write-movie`` (implies a rendered, fixed
+    #: 60 fps capture without ``--headless``). ``None`` keeps normal behaviour.
+    movie: str | None = None
+    #: Optional argv prefix prepended to the whole command (e.g. ``xvfb-run``).
+    command_prefix: tuple[str, ...] = ()
 
     def resolved_project(self) -> Path:
         """The game checkout, or raise :class:`GodotUnavailable`."""
@@ -150,6 +158,21 @@ class LaunchConfig:
         args.extend(self.extra_args)
         return args
 
+    def engine_flags(self) -> list[str]:
+        """Engine-level flags for the selected output mode.
+
+        The default (``headless=True``, ``movie=None``) is byte-identical to
+        the RL-3 determinism contract. ``headless=False`` omits ``--headless``
+        and only adds ``--fixed-fps 60`` when recording a movie, so a plain
+        windowed run keeps Godot's real-time pacing.
+        """
+        if self.headless:
+            return list(ENGINE_FLAGS)
+        flags: list[str] = []
+        if self.movie is not None:
+            flags.extend(["--write-movie", str(self.movie), "--fixed-fps", "60"])
+        return flags
+
     def build_command(self, *, use_scene_override: bool = False) -> list[str]:
         """The exact argv the launcher runs.
 
@@ -159,11 +182,12 @@ class LaunchConfig:
         positional scene and relies on an ``override.cfg`` next to the binary
         that points ``run/main_scene`` at the RL scene instead.
         """
+        prefix = list(self.command_prefix)
         if self.exported_binary is not None:
             binary = Path(self.exported_binary).expanduser()
             if not binary.is_file():
                 raise GodotUnavailable(f"exported binary '{binary}' does not exist")
-            head = [str(binary), *ENGINE_FLAGS]
+            head = [*prefix, str(binary), *self.engine_flags()]
             if not use_scene_override:
                 head.append(self.scene)
         else:
@@ -173,16 +197,50 @@ class LaunchConfig:
                     "no godot binary found (set ASHCROWN_GODOT or pass godot_bin=)"
                 )
             project = self.resolved_project()
+            flags = self.engine_flags()
+            if self.headless:
+                flags.extend(["--audio-driver", "Dummy"])
             head = [
+                *prefix,
                 godot,
-                *ENGINE_FLAGS,
-                "--audio-driver",
-                "Dummy",
+                *flags,
                 "--path",
                 str(project),
                 self.scene,
             ]
         return [*head, "--", *self.user_args()]
+
+
+class _LineBuffer:
+    """Bounded log ring whose appends and snapshots share one lock.
+
+    The stdout/stderr pump threads append continuously while the startup loop
+    and error reporters read the captured tail. Iterating a bare ``deque``
+    raises ``RuntimeError`` when it is mutated mid-iteration, so every append
+    and every snapshot goes through the shared lock instead.
+    """
+
+    def __init__(self, lock: threading.Lock, maxlen: int) -> None:
+        self._lock = lock
+        self._lines: collections.deque[str] = collections.deque(maxlen=maxlen)
+
+    def append(self, line: str) -> None:
+        with self._lock:
+            self._lines.append(line)
+
+    def snapshot(self) -> list[str]:
+        with self._lock:
+            return list(self._lines)
+
+    def __iter__(self) -> Any:
+        return iter(self.snapshot())
+
+    def __reversed__(self) -> Any:
+        return reversed(self.snapshot())
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._lines)
 
 
 class GodotProcess:
@@ -202,8 +260,9 @@ class GodotProcess:
         self._process: subprocess.Popen[str] | None = None
         self._client: AshCrownClient | None = None
         self._ready: dict[str, Any] | None = None
-        self._stdout: collections.deque[str] = collections.deque(maxlen=LOG_TAIL_LINES)
-        self._stderr: collections.deque[str] = collections.deque(maxlen=LOG_TAIL_LINES)
+        self._log_lock = threading.Lock()
+        self._stdout: _LineBuffer = _LineBuffer(self._log_lock, LOG_TAIL_LINES)
+        self._stderr: _LineBuffer = _LineBuffer(self._log_lock, LOG_TAIL_LINES)
         self._readers: list[threading.Thread] = []
         self._temporary_port_file: Path | None = None
         self._override_file: Path | None = None
@@ -230,13 +289,15 @@ class GodotProcess:
             # A caller-supplied path may still hold the port of an older run;
             # reading it would make a dead process look ready.
             Path(self.config.port_file).unlink(missing_ok=True)
-        self._spawn(use_scene_override=False)
         try:
+            self._spawn(use_scene_override=False)
             try:
                 self._ready = self._wait_ready()
             except GodotProcessError as exc:
                 if not self._can_retry_with_scene_override(exc):
                     raise
+                # Drop the dead first attempt before spawning the retry.
+                self._kill_and_reap(graceful=False)
                 self._write_scene_override()
                 self._spawn(use_scene_override=True)
                 self._ready = self._wait_ready()
@@ -342,12 +403,12 @@ class GodotProcess:
     @property
     def stdout_tail(self) -> str:
         """Captured stdout lines (bounded ring)."""
-        return "\n".join(self._stdout)
+        return "\n".join(self._stdout.snapshot())
 
     @property
     def stderr_tail(self) -> str:
         """Captured stderr lines (bounded ring)."""
-        return "\n".join(self._stderr)
+        return "\n".join(self._stderr.snapshot())
 
     def wait(self, timeout: float | None = None) -> int:
         """Wait for the engine to exit and return its code."""
@@ -367,20 +428,28 @@ class GodotProcess:
         """
         process = self._process
         self._process = None
-        if process is not None:
-            if graceful:
-                try:
-                    process.wait(timeout=self.config.shutdown_timeout_sec)
-                except subprocess.TimeoutExpired:
-                    pass
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-        self._drain_readers()
+        try:
+            if process is not None:
+                if graceful:
+                    try:
+                        process.wait(timeout=self.config.shutdown_timeout_sec)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if process.poll() is None:
+                    try:
+                        process.terminate()
+                    except OSError:
+                        pass
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            process.kill()
+                        except OSError:
+                            pass
+                        process.wait()
+        finally:
+            self._drain_readers()
 
     def _drain_readers(self, timeout: float = 1.0) -> None:
         """Join the stdout/stderr pumps so their tails are complete.
@@ -455,7 +524,7 @@ class GodotProcess:
         self._readers = readers
 
     @staticmethod
-    def _pump(stream: Any, sink: collections.deque[str]) -> None:
+    def _pump(stream: Any, sink: _LineBuffer) -> None:
         try:
             for line in stream:
                 sink.append(line.rstrip("\n"))
@@ -501,7 +570,7 @@ class GodotProcess:
         return payload if self._valid_ready(payload) else None
 
     def _read_ready_line(self) -> dict[str, Any] | None:
-        for line in reversed(self._stdout):
+        for line in reversed(self._stdout.snapshot()):
             if not line.startswith("RL_READY "):
                 continue
             try:
